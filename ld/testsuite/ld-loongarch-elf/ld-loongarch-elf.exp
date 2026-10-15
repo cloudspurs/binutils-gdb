@@ -56,6 +56,7 @@ if [istarget "loongarch64-*-*"] {
     run_dump_test "sframe-reloc-ld-r"
     run_dump_test "check_got_relax"
     run_dump_test "sframe-abi"
+    run_dump_test "sframe-relax"
     run_dump_test "sframe-flex-fde-ld-r"
     run_dump_test "sframe-flex-fde-ld"
     run_dump_test "sframe-plt"
