@@ -503,13 +503,18 @@ struct sframe_func_bfdinfo
 {
   /* Whether the function has been discarded from the final output.  */
   bool func_deleted_p;
+  /* Whether the function FRE block contains a relocation that must be
+     remapped for relocatable output.  */
+  bool func_has_fre_reloc;
   /* Relocation offset of the function start address.  */
   unsigned int func_r_offset;
   /* Relocation index of the function start address.  */
   unsigned int func_reloc_index;
-  /* Relocation offset of the function size.  */
+  /* Relocation offset of the function size, or zero if absent.  */
   unsigned int func_size_r_offset;
-  /* Offset and size of the function FRE block in the input SFrame section.  */
+  /* Offset and size of the function FRE block in the input SFrame section.
+     Relocatable links use the range to associate FRE relocations with this
+     FDE and use the size when calculating the compacted output FRE layout.  */
   unsigned int func_fre_offset;
   unsigned int func_fre_size;
 };
@@ -544,6 +549,12 @@ struct sframe_enc_info
   struct sframe_encoder_ctx *sfe_ctx;
   /* Output section.  */
   asection *sframe_section;
+  /* Number of FDEs to be emitted in the output SFrame section.  Used to
+     calculate the start of the FRE data.  */
+  bfd_size_type sfe_fde_count;
+  /* Number of FRE bytes currently added to the output SFrame section.
+     Used to locate FRE data from subsequent input sections.  */
+  bfd_size_type sfe_fre_size;
 };
 
 /* Enum used to identify target specific extensions to the elf_obj_tdata

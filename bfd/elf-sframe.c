@@ -148,6 +148,7 @@ sframe_decoder_init_func_bfdinfo (bfd *abfd,
 
       bool start_found = false;
       bool size_found = false;
+      bool fre_found = false;
 
       /* Record the function start, size, and FRE relocations in one
 	 traversal.  */
@@ -172,13 +173,27 @@ sframe_decoder_init_func_bfdinfo (bfd *abfd,
 	      continue;
 	    }
 
-	  if (start_found && size_found)
+	  if (!fre_found
+	      && rel->r_offset >= fre_offset
+	      && rel->r_offset - fre_offset < fre_size)
+	    {
+	      func_bfdinfo->func_has_fre_reloc = true;
+	      fre_found = true;
+	    }
+
+	  if (start_found
+	      && size_found
+	      && (fre_size == 0 || fre_found))
 	    break;
 	}
 
       if (!start_found)
 	return false;
 
+      /* Record every FRE block, even when it has no relocation.  Its range
+	 is used to identify relocations owned by this FDE, and its size is
+	 needed to calculate the output FRE block layout.  The full range is
+	 also used to read relocated contents after relaxation.  */
       func_bfdinfo->func_fre_offset = fre_offset;
       func_bfdinfo->func_fre_size = fre_size;
     }
@@ -406,6 +421,22 @@ _bfd_elf_set_section_sframe (bfd *abfd, struct bfd_link_info *info)
 
   elf_section_type (cfsec) = SHT_GNU_SFRAME;
   elf_sframe (abfd) = cfsec;
+
+  struct sframe_enc_info *sfe_info = &elf_hash_table (info)->sfe_info;
+  sfe_info->sfe_fde_count = 0;
+  sfe_info->sfe_fre_size = 0;
+  /* Count retained FDEs to locate FRE data after the FDE table.  */
+  for (asection *sec = cfsec->map_head.s; sec != NULL; sec = sec->map_head.s)
+    {
+      if (sec->sec_info_type != SEC_INFO_TYPE_SFRAME)
+	continue;
+
+      struct sframe_dec_info *sfd_info = sec->sec_info;
+      unsigned int num_fdes = sframe_decoder_get_num_fidx (sfd_info->sfd_ctx);
+      for (unsigned int i = 0; i < num_fdes; i++)
+	if (!sframe_decoder_func_deleted_p (sfd_info, i))
+	  sfe_info->sfe_fde_count++;
+    }
 
   return true;
 }
@@ -649,6 +680,7 @@ _bfd_elf_merge_section_sframe (bfd *abfd,
       err = sframe_encoder_add_fres_buf (sfe_ctx, cur_fidx - 1 + num_enc_fidx,
 					 num_fres, fres_buf, fres_buf_size);
       BFD_ASSERT (!err);
+      sfe_info->sfe_fre_size += fres_buf_size;
     }
 
   sfd_info->sfd_state = SFRAME_SEC_MERGED;
@@ -702,8 +734,16 @@ _bfd_elf_sframe_section_offset (bfd *output_bfd ATTRIBUTE_UNUSED,
      functions (between index 0 and sec_fde_idx), if any.  */
   out_num_fdes = 0;
   sec_fde_idx = 0;
+  bool sec_fde_start_found = false;
+  bool sec_fde_size_found = false;
+  bool sec_fde_fre_found = false;
+  bool relocatable = bfd_link_relocatable (info);
+  bool has_remap_relocs = false;
   for (unsigned int i = 0; i < sfd_num_fdes; i++)
     {
+      struct sframe_func_bfdinfo *func_bfdinfo
+	= &sfd_info->sfd_func_bfdinfo[i];
+
       sfd_fde_offset = sframe_decoder_get_offsetof_fde_start_addr (sfd_ctx,
 								   i, NULL);
       if (!sframe_decoder_func_deleted_p (sfd_info, i))
@@ -713,9 +753,44 @@ _bfd_elf_sframe_section_offset (bfd *output_bfd ATTRIBUTE_UNUSED,
 	{
 	  /* Found the index of the FDE (at OFFSET) in the input section.  */
 	  sec_fde_idx = i;
+	  sec_fde_start_found = true;
 	  break;
 	}
+
+      if (relocatable && func_bfdinfo->func_size_r_offset != 0)
+	{
+	  has_remap_relocs = true;
+	  if (func_bfdinfo->func_size_r_offset == offset)
+	    {
+	      sec_fde_idx = i;
+	      sec_fde_size_found = true;
+	      break;
+	    }
+	}
+
+      if (relocatable && func_bfdinfo->func_has_fre_reloc)
+	{
+	  uint32_t func_fre_offset = func_bfdinfo->func_fre_offset;
+	  uint32_t func_fre_size = func_bfdinfo->func_fre_size;
+
+	  has_remap_relocs = true;
+	  if (offset >= func_fre_offset
+	      && offset - func_fre_offset < func_fre_size)
+	    {
+	      sec_fde_idx = i;
+	      sec_fde_fre_found = true;
+	      break;
+	    }
+	}
     }
+
+  /* Keep FDE start address, function size, and FRE relocations in
+     relocatable output.  */
+  if (!sec_fde_start_found
+      && !sec_fde_size_found
+      && !sec_fde_fre_found
+      && has_remap_relocs)
+    return (bfd_vma) -1;
 
   if (sframe_decoder_func_deleted_p (sfd_info, sec_fde_idx))
     return (bfd_vma) -1;
@@ -727,6 +802,36 @@ _bfd_elf_sframe_section_offset (bfd *output_bfd ATTRIBUTE_UNUSED,
   new_offset = sframe_decoder_get_offsetof_fde_start_addr (sfd_ctx,
 							   out_num_fdes - 1,
 							   NULL);
+
+  /* new_offset is the output FDE start.  offset - sfd_fde_offset is
+     the function size field's offset within the input FDE.  */
+  if (sec_fde_size_found)
+    new_offset += offset - sfd_fde_offset;
+  else if (sec_fde_fre_found)
+    {
+      /* FRE blocks follow the complete output FDE table and are concatenated
+	 in function order.  */
+      bfd_size_type output_fre_offset = sfe_info->sfe_fre_size;
+
+      /* Add the sizes of retained FRE blocks before the target FDE in
+	 this input section.  */
+      for (unsigned int i = 0; i < sec_fde_idx; i++)
+	if (!sframe_decoder_func_deleted_p (sfd_info, i))
+	  output_fre_offset += sfd_info->sfd_func_bfdinfo[i].func_fre_size;
+
+      /* All FRE data follows the output header and complete FDE table
+	 containing sfe_fde_count entries.  */
+      output_fre_offset
+	+= (sframe_decoder_get_hdr_size (sfd_ctx)
+	    + sfe_info->sfe_fde_count * sizeof (sframe_func_desc_idx_v3));
+
+      /* output_fre_offset is the output FRE block start.  offset minus
+	 func_fre_offset is the relocation's offset within the input FRE
+	 block.  */
+      new_offset = (output_fre_offset
+		    + offset
+		    - sfd_info->sfd_func_bfdinfo[sec_fde_idx].func_fre_offset);
+    }
   /* Recall that SFrame section merging has distinct requirements: All SFrame
      FDEs from input sections are clubbed together in the beginning of the
      output section.  So, at this point in the current function, the new_offset
