@@ -26,9 +26,22 @@
 #include "elf-bfd.h"
 #include "objalloc.h"
 #include "splay-tree.h"
+#include "sframe.h"
+#include "sframe-api.h"
 #include "elf/loongarch.h"
 #include "elfxx-loongarch.h"
 #include "opcode/loongarch.h"
+
+#define LARCH_ELF_LOG_WORD_BYTES (ARCH_SIZE == 32 ? 2 : 3)
+#define LARCH_ELF_WORD_BYTES (1 << LARCH_ELF_LOG_WORD_BYTES)
+
+#define PLT_HEADER_INSNS 8
+#define PLT_HEADER_SIZE (PLT_HEADER_INSNS * 4)
+
+#define PLT_ENTRY_INSNS 4
+#define PLT_ENTRY_SIZE (PLT_ENTRY_INSNS * 4)
+
+#define GOT_ENTRY_SIZE (LARCH_ELF_WORD_BYTES)
 
 static bool
 loongarch_info_to_howto_rela (bfd *abfd, arelent *cache_ptr,
@@ -98,12 +111,54 @@ struct relr_entry
   bfd_vma off;
 };
 
+/* The first FDE starts immediately after the linker-created SFrame header.  */
+#define PLT_SFRAME_FDE_START_OFFSET sizeof (sframe_header)
+
+#define SFRAME_PLT0_MAX_NUM_FRES 1
+#define SFRAME_PLTN_MAX_NUM_FRES 1
+
+struct elf_loongarch_sframe_plt
+{
+  unsigned int plt0_entry_size;
+  unsigned int plt0_num_fres;
+  const sframe_frame_row_entry *plt0_fres[SFRAME_PLT0_MAX_NUM_FRES];
+
+  unsigned int pltn_entry_size;
+  unsigned int pltn_num_fres;
+  const sframe_frame_row_entry *pltn_fres[SFRAME_PLTN_MAX_NUM_FRES];
+};
+
+/* PLT0 and PLTn do not change SP or save RA.  Their FRE therefore describes
+   an unchanged CFA relative to SP, leaving RA to remain in $r1.  */
+static const sframe_frame_row_entry loongarch_sframe_plt_fre =
+{
+  0, /* SFrame FRE start address.  */
+  { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  SFRAME_V1_FRE_INFO (SFRAME_BASE_REG_SP, 1, SFRAME_FRE_OFFSET_1B)
+};
+
+/* SFrame helper object for PLT.  */
+static const struct elf_loongarch_sframe_plt elf_loongarch_sframe_plt =
+{
+  PLT_HEADER_SIZE,
+  1, /* Number of FREs for PLT0.  */
+  { &loongarch_sframe_plt_fre }, /* Array of SFrame FREs for PLT0.  */
+  PLT_ENTRY_SIZE,
+  1, /* Number of FREs for PLTn.  */
+  { &loongarch_sframe_plt_fre }, /* Array of SFrame FREs for PLTn.  */
+};
+
 struct loongarch_elf_link_hash_table
 {
   struct elf_link_hash_table elf;
 
   /* Short-cuts to get to dynamic linker sections.  */
   asection *sdyntdata;
+
+  sframe_encoder_ctx *plt_cfe_ctx;
+  asection *plt_sframe;
+  /* The .sframe helper object for .plt section.  */
+  const struct elf_loongarch_sframe_plt *sframe_plt;
 
   /* Small local sym to section mapping cache.  */
   struct sym_cache sym_cache;
@@ -184,17 +239,6 @@ loongarch_elf_new_section_hook (bfd *abfd, asection *sec)
 #define MINUS_ONE ((bfd_vma) 0 - 1)
 
 #define sec_addr(sec) ((sec)->output_section->vma + (sec)->output_offset)
-
-#define LARCH_ELF_LOG_WORD_BYTES (ARCH_SIZE == 32 ? 2 : 3)
-#define LARCH_ELF_WORD_BYTES (1 << LARCH_ELF_LOG_WORD_BYTES)
-
-#define PLT_HEADER_INSNS 8
-#define PLT_HEADER_SIZE (PLT_HEADER_INSNS * 4)
-
-#define PLT_ENTRY_INSNS 4
-#define PLT_ENTRY_SIZE (PLT_ENTRY_INSNS * 4)
-
-#define GOT_ENTRY_SIZE (LARCH_ELF_WORD_BYTES)
 
 /* Reserve two entries of GOTPLT for ld.so, one is used for PLT
    resolver _dl_runtime_resolve, the other is used for link map.  */
@@ -377,6 +421,107 @@ loongarch_make_plt_entry (bfd_vma got_plt_entry_addr, bfd_vma plt_entry_addr,
   return true;
 }
 
+/* Create SFrame stack trace information for the PLT section.  */
+static bool
+loongarch_elf_create_sframe_plt (struct bfd_link_info *info)
+{
+  struct loongarch_elf_link_hash_table *htab = loongarch_elf_hash_table (info);
+  asection *dpltsec = htab->elf.splt;
+  int err = 0;
+
+  unsigned int num_plt0_fres = htab->sframe_plt->plt0_num_fres;
+  unsigned int plt0_entry_size = htab->sframe_plt->plt0_entry_size;
+  unsigned int pltn_entry_size = htab->sframe_plt->pltn_entry_size;
+  unsigned int num_pltn_fres = htab->sframe_plt->pltn_num_fres;
+  unsigned int num_pltn_entries
+      = (dpltsec->size - plt0_entry_size) / pltn_entry_size;
+  const sframe_frame_row_entry * const *pltn_fres = htab->sframe_plt->pltn_fres;
+
+  sframe_encoder_ctx **ectx = &htab->plt_cfe_ctx;
+  *ectx = sframe_encode (SFRAME_VERSION_3,
+			 SFRAME_F_FDE_FUNC_START_PCREL,
+			 SFRAME_ABI_LOONGARCH_ENDIAN_LITTLE,
+			 SFRAME_CFA_FIXED_FP_INVALID,
+			 SFRAME_CFA_FIXED_RA_INVALID,
+			 &err);
+
+  uint32_t fre_type = sframe_calc_fre_type (dpltsec->size);
+  unsigned char func_info
+      = sframe_fde_create_func_info (fre_type, SFRAME_V3_FDE_PCTYPE_INC);
+
+  if (plt0_entry_size)
+    {
+      /* Add SFrame FDE and the associated FREs for PLT0.  The function start
+	 address is updated later at _bfd_elf_merge_section_sframe time.  */
+      sframe_encoder_add_funcdesc_v3 (*ectx,
+				      0, /* func start addr.  */
+				      plt0_entry_size,
+				      func_info,
+				      0, /* func_info2.  */
+				      0, /* Rep block size.  */
+				      0 /* Num FREs.  */);
+      for (unsigned int j = 0; j < num_plt0_fres; j++)
+	{
+	  sframe_frame_row_entry plt0_fre = *(htab->sframe_plt->plt0_fres[j]);
+	  sframe_encoder_add_fre (*ectx, 0, &plt0_fre);
+	}
+    }
+
+  if (num_pltn_entries)
+    {
+      /* PLTn entries use an SFrame FDE of type SFRAME_V3_FDE_PCTYPE_MASK to
+	 exploit the repetitive pattern of the instructions in these entries.
+	 Using this SFrame FDE type helps in keeping the SFrame stack trace
+	 info for PLTn entries compact.  */
+      func_info = sframe_fde_create_func_info (fre_type,
+					       SFRAME_V3_FDE_PCTYPE_MASK);
+      /* Add the SFrame FDE for all PCs starting at the first PLTn entry
+	 (hence, function start address = plt0_entry_size).  As usual,
+	 this will be updated later at _bfd_elf_merge_section_sframe,
+	 by when the sections are relocated.  */
+      sframe_encoder_add_funcdesc_v3 (*ectx,
+				      plt0_entry_size, /* func start addr.  */
+				      dpltsec->size - plt0_entry_size,
+				      func_info,
+				      0, /* func_info2.  */
+				      pltn_entry_size,
+				      0 /* Num FREs.  */);
+
+      for (unsigned int j = 0; j < num_pltn_fres; j++)
+	{
+	  unsigned int func_idx = plt0_entry_size ? 1 : 0;
+	  sframe_frame_row_entry pltn_fre = *(pltn_fres[j]);
+	  sframe_encoder_add_fre (*ectx, func_idx, &pltn_fre);
+	}
+    }
+
+  return true;
+}
+
+/* Write the linker-created SFrame section for PLT.  */
+static bool
+loongarch_elf_write_sframe_plt (struct bfd_link_info *info)
+{
+  struct loongarch_elf_link_hash_table *htab = loongarch_elf_hash_table (info);
+  sframe_encoder_ctx **ectx = &htab->plt_cfe_ctx;
+  asection *sec = htab->plt_sframe;
+
+  BFD_ASSERT (*ectx);
+
+  int err = 0;
+  size_t sec_size;
+  void *contents = sframe_encoder_write (*ectx, &sec_size, false, &err);
+
+  sec->size = (bfd_size_type) sec_size;
+  sec->contents = (unsigned char *) bfd_zalloc (htab->elf.dynobj, sec->size);
+  sec->alloced = 1;
+  memcpy (sec->contents, contents, sec_size);
+
+  sframe_encoder_free (ectx);
+
+  return true;
+}
+
 /* Create an entry in an LoongArch ELF linker hash table.  */
 
 static struct bfd_hash_entry *
@@ -484,6 +629,8 @@ elfNN_loongarch_link_hash_table_free (bfd *obfd)
 {
   struct loongarch_elf_link_hash_table *ret;
   ret = (struct loongarch_elf_link_hash_table *) obfd->link.hash;
+
+  sframe_encoder_free (&ret->plt_cfe_ctx);
 
   if (ret->loc_hash_table)
     htab_delete (ret->loc_hash_table);
@@ -674,7 +821,6 @@ static bool
 loongarch_elf_create_dynamic_sections (bfd *dynobj, struct bfd_link_info *info)
 {
   struct loongarch_elf_link_hash_table *htab;
-
   htab = loongarch_elf_hash_table (info);
   BFD_ASSERT (htab != NULL);
 
@@ -683,6 +829,24 @@ loongarch_elf_create_dynamic_sections (bfd *dynobj, struct bfd_link_info *info)
 
   if (!_bfd_elf_create_dynamic_sections (dynobj, info))
     return false;
+
+  htab->sframe_plt = &elf_loongarch_sframe_plt;
+
+  if (htab->elf.splt != NULL
+      && _bfd_elf_sframe_present_input_bfds (info)
+      && !info->discard_sframe)
+    {
+      flagword flags = (SEC_ALLOC | SEC_LOAD | SEC_READONLY
+			| SEC_HAS_CONTENTS | SEC_IN_MEMORY
+			| SEC_LINKER_CREATED);
+
+      htab->plt_sframe = bfd_make_section_anyway_with_flags (dynobj,
+							     ".sframe",
+							     flags);
+      if (htab->plt_sframe == NULL)
+	return false;
+      elf_section_type (htab->plt_sframe) = SHT_GNU_SFRAME;
+    }
 
   if (!bfd_link_pic (info))
     htab->sdyntdata
@@ -2734,6 +2898,20 @@ loongarch_elf_late_size_sections (struct bfd_link_info *info)
   htab_traverse (htab->loc_hash_table,
 		 elfNN_allocate_local_ifunc_dynrelocs, info);
 
+  if (_bfd_elf_sframe_present (info)
+      && htab->plt_sframe != NULL
+      && htab->elf.splt != NULL
+      && htab->elf.splt->size != 0
+      && !bfd_is_abs_section (htab->elf.splt->output_section))
+    {
+      loongarch_elf_create_sframe_plt (info);
+      /* FIXME - Dirty Hack.  Set the size to something non-zero for now,
+	 so that the section does not get stripped out below.  The precise
+	 size of this section is known only when the contents are
+	 serialized in _bfd_s390x_elf_write_sframe_plt.  */
+      htab->plt_sframe->size = sizeof (sframe_header) + 1;
+    }
+
   /* Don't allocate .got.plt section if there are no PLT.  */
   if (htab->elf.sgotplt && htab->elf.sgotplt->size == GOTPLT_HEADER_SIZE
       && (htab->elf.splt == NULL || htab->elf.splt->size == 0))
@@ -2767,7 +2945,8 @@ loongarch_elf_late_size_sections (struct bfd_link_info *info)
 
       if (s == htab->elf.splt || s == htab->elf.iplt || s == htab->elf.sgot
 	  || s == htab->elf.sgotplt || s == htab->elf.igotplt
-	  || s == htab->elf.sdynbss || s == htab->elf.sdynrelro)
+	  || s == htab->elf.sdynbss || s == htab->elf.sdynrelro
+	  || s == htab->plt_sframe)
 	{
 	  /* Strip this section if we don't need it; see the
 	     comment below.  */
@@ -2813,6 +2992,11 @@ loongarch_elf_late_size_sections (struct bfd_link_info *info)
       if ((s->flags & SEC_HAS_CONTENTS) == 0)
 	continue;
 
+      /* Skip allocating contents for .sframe section as it is written
+	 out differently.  See below.  */
+      if (s == htab->plt_sframe)
+	continue;
+
       /* Allocate memory for the section contents.  Zero the memory
 	 for the benefit of .rela.plt, which has 4 unused entries
 	 at the beginning, and we don't want garbage.  */
@@ -2821,6 +3005,13 @@ loongarch_elf_late_size_sections (struct bfd_link_info *info)
 	return false;
       s->alloced = 1;
     }
+
+  if (_bfd_elf_sframe_present (info)
+      && htab->plt_sframe != NULL
+      && htab->elf.splt != NULL
+      && htab->elf.splt->size != 0
+      && htab->plt_sframe->contents == NULL)
+    loongarch_elf_write_sframe_plt (info);
 
   if (elf_hash_table (info)->dynamic_sections_created)
     {
@@ -6762,6 +6953,34 @@ loongarch_elf_finish_dynamic_sections (struct bfd_link_info *info,
 	}
 
       elf_section_data (output_section)->this_hdr.sh_entsize = GOT_ENTRY_SIZE;
+    }
+
+  /* Make any adjustment if necessary and merge .sframe section to
+     create the final .sframe section for output_bfd.  */
+  if (htab->plt_sframe != NULL
+      && htab->plt_sframe->contents != NULL)
+    {
+      if (htab->elf.splt != NULL
+	  && htab->elf.splt->size != 0
+	  && (htab->elf.splt->flags & SEC_EXCLUDE) == 0
+	  && htab->elf.splt->output_section != NULL
+	  && htab->plt_sframe->output_section != NULL)
+	{
+	  bfd_vma plt_start = htab->elf.splt->output_section->vma;
+	  bfd_vma sframe_start = htab->plt_sframe->output_section->vma
+				 + htab->plt_sframe->output_offset
+				 + PLT_SFRAME_FDE_START_OFFSET;
+	  bfd_put_signed_64 (dynobj, plt_start - sframe_start,
+			     htab->plt_sframe->contents
+			     + PLT_SFRAME_FDE_START_OFFSET);
+	}
+      if (htab->plt_sframe->sec_info_type == SEC_INFO_TYPE_SFRAME)
+	{
+	  if (! _bfd_elf_merge_section_sframe (info->output_bfd, info,
+					       htab->plt_sframe,
+					       htab->plt_sframe->contents))
+	    return false;
+	}
     }
 
   return true;
