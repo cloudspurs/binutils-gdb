@@ -143,7 +143,8 @@ extern "C"
      - CFA may be non-SP/FP based.
      - CFA, FP may encode dereferencing of register after offset adjustment
      - RA may be in a non-default register.
-   Currently used for SFRAME_ABI_AMD64_ENDIAN_LITTLE.  */
+   Currently used for SFRAME_ABI_AMD64_ENDIAN_LITTLE,
+   SFRAME_ABI_S390X_ENDIAN_BIG, and SFRAME_ABI_LOONGARCH_ENDIAN_LITTLE.  */
 #define SFRAME_FDE_TYPE_FLEX	  1
 
 typedef struct sframe_preamble
@@ -214,7 +215,8 @@ typedef struct sframe_func_desc_entry_v2
      - 2-bits: Unused.
      ------------------------------------------------------------------------
      |     Unused    |  PAC auth A/B key (aarch64) |  FDE type |   FRE type   |
-     |               |     Unused (amd64, s390x)   |           |              |
+     |               |     Unused (amd64, s390x,   |           |              |
+     |               |         loongarch)          |           |              |
      ------------------------------------------------------------------------
      8               6                             5           4              0     */
   uint8_t sfde_func_info;
@@ -399,7 +401,8 @@ typedef struct sframe_fre_info
      - 1 bit: Mangled RA state bit (aarch64 only).
      ----------------------------------------------------------------------------------
      | Mangled-RA (aarch64) | Size of Data Words |  Number of Data Words  |   base_reg |
-     | Unused (amd64, s390x)|                    |                        |            |
+     | Unused (amd64, s390x,|                    |                        |            |
+     | loongarch)           |                    |                        |            |
      ----------------------------------------------------------------------------------
      8                     7                    5                        1            0
 
@@ -437,7 +440,7 @@ typedef struct sframe_fre_info
 
 /* SFrame Frame Row Entry definitions.
 
-   Used for Default FDEs in AMD64, AARCH64, and s390x.
+   Used for Default FDEs in AMD64, AArch64, s390x, and LoongArch.
 
    An SFrame Frame Row Entry is a self-sufficient record which contains
    information on how to generate the stack trace for the specified range of
@@ -447,17 +450,21 @@ typedef struct sframe_fre_info
 
    The interpretation of FRE stack offsets for default FDEs is ABI-specific:
 
+   For stack-based RA and FP recovery rules below, an offset denotes the
+   address of the stack slot holding the saved register value; it is not the
+   value of the register itself.
+
    AMD64:
      offset1 (interpreted as CFA = BASE_REG + offset1)
       if FP is being tracked
-	offset2 (intrepreted as FP = CFA + offset2)
+	offset2 (interpreted as FP = *(CFA + offset2))
       fi
 
     AARCH64:
      offset1 (interpreted as CFA = BASE_REG + offset1)
      if FP is being tracked (in other words, if frame record created)
-       offset2 (interpreted as RA = CFA + offset2)
-       offset3 (intrepreted as FP = CFA + offset3)
+       offset2 (interpreted as RA = *(CFA + offset2))
+       offset3 (interpreted as FP = *(CFA + offset3))
      fi
      Note that in AAPCS64, a frame record, if created, will save both FP and
      LR on stack.
@@ -465,21 +472,34 @@ typedef struct sframe_fre_info
    s390x:
      offset1 (interpreted as CFA = BASE_REG + offset1)
      if RA is being tracked
-       offset2 (interpreted as RA = CFA + offset2; an offset value of
+       offset2 (interpreted as RA = *(CFA + offset2); an offset value of
 	       SFRAME_FRE_RA_OFFSET_INVALID indicates a dummy padding RA offset
 	       to represent FP without RA saved on stack)
        if FP is being tracked
-	 offset3 (intrepreted as FP = CFA + offset3)
+	 offset3 (interpreted as FP = *(CFA + offset3))
        fi
      else
       if FP is being tracked
-	offset2 (intrepreted as FP = CFA + offset2)
+	offset2 (interpreted as FP = *(CFA + offset2))
       fi
     fi
     Note that in s390x, if a FP/RA is to be restored from a register, flex FDEs
     are used in SFrame V3.  In SFrame V2, default FDEs were used: the
     least-significant bit of the offset was set to indicate that the encoded
     value is a DWARF register number shifted to the left by 1.
+
+   LoongArch:
+     offset1 (interpreted as CFA = BASE_REG + offset1)
+     if RA is being tracked
+       offset2 (interpreted as RA = *(CFA + offset2))
+       if FP is being tracked
+	 offset3 (interpreted as FP = *(CFA + offset3))
+       fi
+     fi
+     LoongArch uses a flex FDE when RA or FP tracking cannot be represented
+     by the default FDE.  This includes recovery from a register or expression
+     and FP recovery from the stack when RA has no stack recovery rule.  The
+     RA and FP tracking rules are then encoded explicitly in the flex FDE.
 */
 
 /* Used when SFRAME_FRE_TYPE_ADDR1 is specified as FRE type.  */
