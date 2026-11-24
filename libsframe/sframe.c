@@ -1899,12 +1899,8 @@ sframe_decoder_get_fre (const sframe_decoder_ctx *ctx,
 	 if (!sframe_fre_sanity_check_p (&ifre))
 	   return sframe_set_errno (&err, SFRAME_ERR_FRE_INVAL);
 
-	  /* Although a stricter sanity check on fre_start_addr like:
-	       if (fdep->func_size)
-		 sframe_assert (frep->fre_start_addr < fdep->func_size);
-	     is more suitable, some code has been seen to not abide by it.  See
-	     PR libsframe/33131.  */
-	  sframe_assert (ifre.fre_start_addr <= fdep->func_size);
+	  if (fdep->func_size)
+	    sframe_assert (ifre.fre_start_addr <= fdep->func_size);
 
 	 sframe_frame_row_entry_copy (fre, &ifre);
 
@@ -2184,12 +2180,8 @@ sframe_encoder_add_fre (sframe_encoder_ctx *ectx,
     = frep->fre_start_addr;
   ectx_frep->fre_info = frep->fre_info;
 
-  /* Although a stricter sanity check on fre_start_addr like:
-       if (fdep->func_size)
-	 sframe_assert (frep->fre_start_addr < fdep->func_size);
-     is more suitable, some code has been seen to not abide by it.  See PR
-     libsframe/33131.  */
-  sframe_assert (frep->fre_start_addr <= fdep->func_size);
+  if (fdep->func_size)
+    sframe_assert (frep->fre_start_addr <= fdep->func_size);
 
   /* frep has already been sanity check'd.  Get offsets size.  */
   datawords_sz = sframe_fre_datawords_bytes_size (frep->fre_info);
@@ -2278,12 +2270,8 @@ sframe_encoder_add_fres_buf (sframe_encoder_ctx *ectx,
       if (!sframe_fre_sanity_check_p (ectx_frep))
 	return sframe_set_errno (&err, SFRAME_ERR_FRE_INVAL);
 
-      /* Although a stricter sanity check on fre_start_addr like:
-	   if (fdep->func_size)
-	     sframe_assert (frep->fre_start_addr < fdep->func_size);
-	 is more suitable, some code has been seen to not abide by it.  See PR
-	 libsframe/33131.  */
-      sframe_assert (ectx_frep->fre_start_addr <= fdep->func_size);
+      if (fdep->func_size)
+	sframe_assert (ectx_frep->fre_start_addr <= fdep->func_size);
 
       fre_tbl->count++;
       fres += esz;
