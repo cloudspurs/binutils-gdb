@@ -350,17 +350,20 @@ skip_unknown_opcode (unsigned int opcode,
 
 /* A helper function which parses the header of a macro section.
    If the macro section is the extended (for now called "GNU") type,
-   then this updates *OFFSET_SIZE.  Returns a pointer to just after
-   the header, or issues a complaint and returns NULL on error.  */
+   then this updates *OFFSET_SIZE and *LINE_OFFSET.  Returns a pointer
+   to just after the header, or issues a complaint and returns NULL on
+   error.  */
 
 static const gdb_byte *
 dwarf_parse_macro_header (const gdb_byte **opcode_definitions,
 			  bfd *abfd,
 			  const gdb_byte *mac_ptr,
 			  unsigned int *offset_size,
+			  std::optional<sect_offset> *line_offset,
 			  int section_is_gnu)
 {
   memset (opcode_definitions, 0, 256 * sizeof (gdb_byte *));
+  line_offset->reset ();
 
   if (section_is_gnu)
     {
@@ -380,8 +383,12 @@ dwarf_parse_macro_header (const gdb_byte **opcode_definitions,
       *offset_size = (flags & 1) ? 8 : 4;
 
       if ((flags & 2) != 0)
-	/* We don't need the line table offset.  */
-	mac_ptr += *offset_size;
+	{
+	  LONGEST offset = read_offset (abfd, mac_ptr, *offset_size);
+
+	  *line_offset = (sect_offset) offset;
+	  mac_ptr += *offset_size;
+	}
 
       /* Vendor opcode descriptions.  */
       if ((flags & 4) != 0)
@@ -408,6 +415,32 @@ dwarf_parse_macro_header (const gdb_byte **opcode_definitions,
   return mac_ptr;
 }
 
+/* Decode the line table used by a macro unit.  If the macro unit does
+   not specify a line table offset, return nullptr and let the caller use
+   the compilation unit's line table.  */
+
+static line_header_up
+dwarf_decode_macro_line_header (dwarf2_per_objfile *per_objfile,
+				struct dwarf2_cu *cu,
+				const struct line_header *lh,
+				std::optional<sect_offset> line_offset)
+{
+  if (!line_offset.has_value ())
+    return nullptr;
+
+  dwarf2_section_info *section = get_debug_line_section (cu);
+
+  section->read (per_objfile->objfile);
+  if (section->buffer == nullptr)
+    {
+      complaint (_("missing .debug_line section"));
+      return nullptr;
+    }
+
+  return dwarf_decode_line_header ({section, *line_offset}, per_objfile,
+				   &cu->header, lh->comp_dir ());
+}
+
 /* A helper for dwarf_decode_macros that handles the GNU extensions,
    including DW_MACRO_import.  */
 
@@ -431,14 +464,22 @@ dwarf_decode_macro_bytes (dwarf2_per_objfile *per_objfile,
   enum dwarf_macro_record_type macinfo_type;
   int at_commandline;
   const gdb_byte *opcode_definitions[256];
+  std::optional<sect_offset> line_offset;
 
   mac_ptr = dwarf_parse_macro_header (opcode_definitions, abfd, mac_ptr,
-				      &offset_size, section_is_gnu);
+				      &offset_size, &line_offset,
+				      section_is_gnu);
   if (mac_ptr == NULL)
     {
       /* We already issued a complaint.  */
       return;
     }
+
+  line_header_up macro_lh
+    = dwarf_decode_macro_line_header (per_objfile, cu, lh, line_offset);
+  const struct line_header *unit_lh = lh;
+  if (macro_lh != nullptr)
+    unit_lh = macro_lh.get ();
 
   /* Determines if GDB is still before first DW_MACINFO_start_file.  If true
      GDB is still reading the definitions from command line.  First
@@ -643,7 +684,7 @@ dwarf_decode_macro_bytes (dwarf2_per_objfile *per_objfile,
 	      }
 	    else
 	      current_file = macro_start_file (builder, file, line,
-					       current_file, lh);
+					       current_file, unit_lh);
 	  }
 	  break;
 
@@ -731,7 +772,7 @@ dwarf_decode_macro_bytes (dwarf2_per_objfile *per_objfile,
 	      {
 		dwarf_decode_macro_bytes (per_objfile, builder, include_bfd,
 					  new_mac_ptr, include_mac_end,
-					  current_file, lh, section,
+					  current_file, unit_lh, section,
 					  section_is_gnu, is_dwz, offset_size,
 					  str_section, str_offsets_section,
 					  str_offsets_base, include_hash, cu);
@@ -785,6 +826,7 @@ dwarf_decode_macros (dwarf2_per_objfile *per_objfile,
   struct macro_source_file *current_file = 0;
   enum dwarf_macro_record_type macinfo_type;
   const gdb_byte *opcode_definitions[256];
+  std::optional<sect_offset> line_offset;
 
   abfd = section->get_bfd_owner ();
 
@@ -803,12 +845,19 @@ dwarf_decode_macros (dwarf2_per_objfile *per_objfile,
   mac_end = section->buffer + section->size;
 
   mac_ptr = dwarf_parse_macro_header (opcode_definitions, abfd, mac_ptr,
-				      &offset_size, section_is_gnu);
+				      &offset_size, &line_offset,
+				      section_is_gnu);
   if (mac_ptr == NULL)
     {
       /* We already issued a complaint.  */
       return;
     }
+
+  line_header_up macro_lh
+    = dwarf_decode_macro_line_header (per_objfile, cu, lh, line_offset);
+  const struct line_header *unit_lh = lh;
+  if (macro_lh != nullptr)
+    unit_lh = macro_lh.get ();
 
   do
     {
@@ -859,7 +908,7 @@ dwarf_decode_macros (dwarf2_per_objfile *per_objfile,
 	    mac_ptr += bytes_read;
 
 	    current_file = macro_start_file (builder, file, line,
-					     current_file, lh);
+					     current_file, unit_lh);
 	  }
 	  break;
 
@@ -933,7 +982,7 @@ dwarf_decode_macros (dwarf2_per_objfile *per_objfile,
   mac_ptr = section->buffer + offset;
   include_hash.insert (mac_ptr);
   dwarf_decode_macro_bytes (per_objfile, builder, abfd, mac_ptr, mac_end,
-			    current_file, lh, section, section_is_gnu, 0,
+			    current_file, unit_lh, section, section_is_gnu, 0,
 			    offset_size, str_section, str_offsets_section,
 			    str_offsets_base, include_hash, cu);
 }

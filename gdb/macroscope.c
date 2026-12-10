@@ -74,9 +74,11 @@ sal_macro_scope (struct symtab_and_line sal)
 	 emit it.
 
 	 For the time being, though, we'll just treat these as
-	 occurring at the end of the main source file.  */
+	 occurring at the same line in the main source file.  The line
+	 numbers normally still identify the corresponding position before
+	 the file name was changed by the #line directive.  */
       ms.file = main_file;
-      ms.line = -1;
+      ms.line = sal.line;
 
       complaint (_("symtab found for \"%s\", but that file\n"
 		 "is not covered in the compilation unit's macro information"),
